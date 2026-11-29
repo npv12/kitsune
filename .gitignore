@@ -8,3 +8,4 @@ site/
 _site/
 *.xpi
 kitsune-extension-*.zip
+mise.local.toml

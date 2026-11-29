@@ -83,7 +83,7 @@ import real_browser_failure_artifacts
 from test_bridge_security import Bridge, _free_port, _request
 
 REPO = Path(__file__).resolve().parent.parent
-EXTENSION_ID = "kitsune@junyeong-nero.github.io"
+EXTENSION_ID = "kitsune-zen@npv12.github.io"
 DEFAULT_WS_URL = "ws://127.0.0.1:47652"
 DEFAULT_WS_PORT = "47652"
 BROWSER = os.environ.get("KITSUNE_E2E_BROWSER")

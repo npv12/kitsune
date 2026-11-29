@@ -114,6 +114,8 @@ browser.tabs.onCreated.addListener(tab => {
 browser.tabs.onRemoved.addListener(tabId => {
   actionStarts.delete(tabId);
   linkFallbackTabs.delete(tabId);
+  seenTabs.delete(tabId);
+  tabSpaces.delete(tabId);
   agentTabs.delete(tabId);
   agentTabOwners.delete(tabId);
   trustedTabInput.delete(tabId);
@@ -236,9 +238,106 @@ function disownAgentTab(tabId) {
   agentTabOwners.delete(tabId);
   browser.sessions?.removeTabValue?.(tabId, AGENT_TAB_KEY).catch(() => {});
 }
+// == Launch identity, the seen-tab registry and cross-space enumeration ==
+// Firefox tab ids restart at low numbers every browser session, so an id kept across a restart can
+// name a different tab. LAUNCH identifies this background page's browser session; a listing
+// carries it, and an id the background has not seen since it loaded is unknown rather than closed.
+// Zen makes the second half worse: tabs.query lists the active space only, so absence from it is
+// evidence of nothing, and a tab moved to another space must stay reachable by id.
+const LAUNCH = (() => {
+  try {
+    return crypto.randomUUID().slice(0, 8);
+  } catch {
+    return Date.now().toString(16).slice(-8);
+  }
+})();
+const seenTabs = new Set();
+const TAB_HORIZON_KEY = 'tabIdHorizon';
+const TAB_ID_PROBE_MARGIN = 25;
+const TAB_PROBE_CHUNK = 50;
+let tabHorizon = 0;
+// The horizon only grows, so one write per new maximum is a handful per session and needs no timer.
+function persistHorizon() {
+  try {
+    browser.storage?.local?.set?.({ [TAB_HORIZON_KEY]: tabHorizon })?.catch?.(() => {});
+  } catch {}
+}
+function noteTab(tab) {
+  const id = tab?.id;
+  if (!Number.isSafeInteger(id)) return tab;
+  seenTabs.add(id);
+  if (id > tabHorizon) {
+    tabHorizon = id;
+    persistHorizon();
+  }
+  return tab;
+}
+function noteTabs(tabs) {
+  for (const tab of tabs || []) noteTab(tab);
+  return tabs;
+}
+const horizonReady = (async () => {
+  try {
+    const stored = await browser.storage?.local?.get?.(TAB_HORIZON_KEY);
+    const storedHorizon = Number(stored?.[TAB_HORIZON_KEY]);
+    if (Number.isSafeInteger(storedHorizon) && storedHorizon > tabHorizon) tabHorizon = storedHorizon;
+  } catch {}
+})();
+// { tab } | { closed: true } | { error }. Only Gecko's "Invalid tab ID" proves closure: a
+// private-window tab, an extension reload in flight and a slow browser all reject too.
+async function tabExists(tabId) {
+  if (!Number.isSafeInteger(tabId) || tabId <= 0) return { closed: true };
+  try {
+    return { tab: noteTab(await browser.tabs.get(tabId)) };
+  } catch (e) {
+    const message = String(e?.message ?? e);
+    if (/invalid tab id/i.test(message)) {
+      seenTabs.delete(tabId);
+      return { closed: true };
+    }
+    return { error: message };
+  }
+}
+// Tabs in other Zen spaces are real, id-addressable tabs that query never lists, so the only way
+// to enumerate them is to ask for ids. Bounded by the highest id this profile has ever shown.
+async function probeTabs(already = new Set()) {
+  await horizonReady;
+  const limit = tabHorizon + TAB_ID_PROBE_MARGIN;
+  const ids = [];
+  for (let id = 1; id <= limit; id++) if (!already.has(id)) ids.push(id);
+  const found = [];
+  for (let start = 0; start < ids.length; start += TAB_PROBE_CHUNK) {
+    const chunk = ids.slice(start, start + TAB_PROBE_CHUNK);
+    const settled = await Promise.allSettled(chunk.map(id => browser.tabs.get(id)));
+    for (const entry of settled) {
+      if (entry.status === 'fulfilled' && entry.value) found.push(noteTab(entry.value));
+    }
+  }
+  return found;
+}
+// Every tab the background can name, hidden ones included. probe is opt-in: it costs one tabs.get
+// per id the profile has ever used, so listings and cleanup ask for it, ordinary writes do not.
+async function allTabs({ probe = false } = {}) {
+  let visible = [];
+  try {
+    visible = noteTabs(await browser.tabs.query({}));
+  } catch {
+    visible = [];
+  }
+  if (!probe) return visible;
+  const hidden = await probeTabs(new Set(visible.map(tab => tab.id))).catch(() => []);
+  return [...visible, ...hidden.filter(tab => !visible.some(v => v.id === tab.id))];
+}
+// Window-wide decisions (close/focus/resize) must count tabs the user has in other spaces: query
+// lists the active one only, and closing a window closes the rest too.
+async function windowTabs(windowId) {
+  if (!Number.isSafeInteger(windowId) || windowId <= 0) return [];
+  const all = await allTabs({ probe: true });
+  return all.filter(tab => tab.windowId === windowId);
+}
 async function restoreAgentTabs() {
   if (!browser.sessions?.getTabValue) return;
-  const tabs = await browser.tabs.query({});
+  const tabs = await allTabs({ probe: true });
   await Promise.all(tabs.map(async tab => {
     const value = await browser.sessions.getTabValue(tab.id, AGENT_TAB_KEY).catch(() => undefined);
     if (isOwnershipValue(value) && !agentTabs.has(tab.id)) {
@@ -250,6 +349,17 @@ async function restoreAgentTabs() {
 // Bridge commands wait for it, so none counts a restored agent tab as the user's. Tabs the
 // agent opens meanwhile are added at once; a tab closed meanwhile has no value to read.
 const agentTabsRestored = restoreAgentTabs().catch(() => {});
+// The popup's stop control: while paused, no agent tab opens. Stored, so it survives a reload.
+const AGENT_PAUSED_KEY = 'agentPaused';
+let agentPaused = false;
+(async () => {
+  try {
+    agentPaused = (await browser.storage?.local?.get?.(AGENT_PAUSED_KEY))?.[AGENT_PAUSED_KEY] === true;
+  } catch {}
+})();
+browser.storage?.onChanged?.addListener((changes, area) => {
+  if (area === 'local' && changes[AGENT_PAUSED_KEY]) agentPaused = changes[AGENT_PAUSED_KEY].newValue === true;
+});
 // Firefox gives a tab the user duplicates the values of its original, and a closed tab the user
 // reopens its own values back. Such a tab is the user's, so its value goes before a reload could
 // count it as the agent's. A reopened tab has its values when tabs.onCreated reports it, a
@@ -583,7 +693,8 @@ async function closeAgentTabs({ idleMs = 0 } = {}) {
   const now = Date.now();
   const idle = tab => !tab.active && !tab.audible && !agentTouched(tab.id)
     && now - (agentTabUsedAt.get(tab.id) ?? backgroundLoadedAt) >= idleMs;
-  const ids = (await browser.tabs.query({}))
+  // Zen keeps other-space tabs out of query; an agent tab the user moved must still be cleanable.
+  const ids = (await allTabs({ probe: true }))
     .filter(tab => cleanableAgentTab(tab) && (!idleMs || idle(tab)))
     .map(tab => tab.id);
   const results = await Promise.allSettled(ids.map(async id => {
@@ -599,7 +710,7 @@ async function closeAgentTabs({ idleMs = 0 } = {}) {
 
 async function agentTabCount() {
   await agentTabsRestored;
-  const tabs = await browser.tabs.query({});
+  const tabs = await allTabs({ probe: true });
   return { count: tabs.filter(cleanableAgentTab).length };
 }
 
@@ -867,6 +978,16 @@ browser.runtime.onMessage.addListener((msg, sender) => {
     if (msg.action === 'takeBackHandoff') return Promise.resolve(takeBackHandoff(msg.tabId));
     if (msg.action === 'toolApprovals') return Promise.resolve(toolApprovalPopup());
     if (msg.action === 'toolApprovalDecision') return Promise.resolve(toolApprovalDecision(msg.id, msg.decision));
+    if (msg.action === 'agentPaused') return Promise.resolve({ paused: agentPaused });
+    if (msg.action === 'setAgentPaused') return (async () => {
+      agentPaused = msg.paused === true;
+      try {
+        await browser.storage?.local?.set?.({ [AGENT_PAUSED_KEY]: agentPaused });
+      } catch {}
+      // Stopping closes what the agent has open; resuming opens nothing.
+      const closed = agentPaused ? (await closeAgentTabs({})).closed ?? 0 : 0;
+      return { paused: agentPaused, closed };
+    })();
   }
   if (fromPopup && msg.action === 'agentTabCount') return agentTabCount();
   if (fromPopup && msg.action === 'closeAgentTabs') return closeAgentTabs();
@@ -955,7 +1076,7 @@ function connect() {
       const [sourceHash, manifestHash] = await Promise.all([SOURCE_HASH, MANIFEST_HASH]);
       if (ws !== socket) return; // replaced while the fingerprints were computed
       ws.send(JSON.stringify({ type: 'hello', version: browser.runtime.getManifest().version, build: KITSUNE_BUILD,
-        sourceHash, manifestHash, popupUsage: true }));
+        sourceHash, manifestHash, popupUsage: true, launch: LAUNCH }));
       sendBrowserState();
       sendApprovalTools().catch(() => {});
       sendBrowserInfo(socket);
@@ -1093,7 +1214,8 @@ function stopHeartbeat() {
 
 async function injectAllTabs() {
   try {
-    const tabs = await browser.tabs.query({});
+    // Include the tabs of other Zen spaces: a tab moved there still needs its content scripts.
+    const tabs = await allTabs({ probe: true });
     let injected = 0, skipped = 0;
     for (const tab of tabs) {
       if (isRestrictedUrl(tab.url)) {
@@ -1228,7 +1350,12 @@ function requireTabAdmission(params) {
 async function requireWindowAdmission(params) {
   const admission = params?.[TAB_ADMISSION];
   if (!admission?.windowId) return requireTabAdmission(params);
-  const tabs = await browser.tabs.query({ windowId: admission.windowId });
+  // The window's visible tabs plus the ones it holds in other spaces: closing a window closes both.
+  const shown = await browser.tabs.query({ windowId: admission.windowId });
+  const seen = new Set(shown.map(tab => tab.id));
+  const hidden = (await allTabs({ probe: true }))
+    .filter(tab => tab.windowId === admission.windowId && !seen.has(tab.id));
+  const tabs = [...shown, ...hidden];
   const ids = new Set(admission.tabs.map(t => t.tabId));
   if (tabs.some(t => !ids.has(t.id))) {
     const result = userTabReadOnlyError('Window tabs changed before dispatch; nothing more was sent',
@@ -1245,11 +1372,12 @@ async function tabWriteError(params) {
   const tabId = params.tabId ?? ((!windowAction || action === 'resizeWindow') ? await getActiveTabId() : null);
   // Bind an implicit target once: a user view change during admission must not retarget the write.
   if (tabId != null) params.tabId = tabId;
-  const tabs = await browser.tabs.query({});
-  const targetTab = tabs.find(t => t.id === tabId);
-  if (tabId != null && !targetTab) {
+  const found = tabId == null ? { tab: null } : await tabExists(tabId);
+  if (found.closed) {
     return tabError(`Tab ${tabId} no longer exists`, 'tab_closed', { tabId });
   }
+  if (found.error) return tabUnavailableError(tabId, found.error, action);
+  const targetTab = found.tab;
   if ((!windowAction || action === 'resizeWindow') && !targetTab) {
     return noActiveTab(action === 'navigate' ? 'No active tab' : 'No active tab found');
   }
@@ -1260,6 +1388,18 @@ async function tabWriteError(params) {
   if (action === 'moveTab' && params.windowId == null) params.windowId = targetTab.windowId;
   const windowIds = windowAction ? [params.windowId]
     : relocating ? [targetTab.windowId, ...(action === 'moveTab' ? [params.windowId] : [])] : [];
+  // A position comes from the visible strip; a tab outside it has none. Window-wide actions need
+  // every tab of the window, including the ones the user has in other spaces.
+  let visible = [];
+  if (!windowAction) {
+    try {
+      visible = noteTabs(await browser.tabs.query({}));
+    } catch {
+      visible = [];
+    }
+  }
+  const tabs = [];
+  for (const windowId of windowIds) tabs.push(...await windowTabs(windowId));
   for (const windowId of windowIds) {
     if (!Number.isSafeInteger(windowId) || windowId <= 0 || !tabs.some(t => t.windowId === windowId)) {
       return tabError(`Window ${windowId} has no available tabs`, 'window_unavailable', { windowId, action }, false);
@@ -1269,8 +1409,11 @@ async function tabWriteError(params) {
   const targets = windowAction ? tabs.filter(t => t.windowId === params.windowId) : [targetTab];
   const tab = !writable && targets.find(t => !ownsTab(t.id, params.ownerId, params.sessionId));
   if (tab && !windowAction && !targetTab.active && scrollingRead(action, params)) return null;
-  if (tab) return userTabReadOnlyError(`Tab ${tab.id} is read-only for this client; nothing was done`,
-    { tabId: tab.id, index: tabs.findIndex(t => t.id === tab.id), action });
+  if (tab) {
+    const index = windowAction ? tabs.findIndex(t => t.id === tab.id) : visible.findIndex(t => t.id === tab.id);
+    return userTabReadOnlyError(`Tab ${tab.id} is read-only for this client; nothing was done`,
+      { tabId: tab.id, index, action });
+  }
   const nativeRefusal = nativeHandoffError(action, tabId);
   if (nativeRefusal) return nativeRefusal;
   if (writable && !NATIVE_INPUT_ACTIONS.has(action)) return null;
@@ -1871,7 +2014,8 @@ async function dispatchCommand(command) {
     case 'endHandoffSession': return endHandoffSession(params.sessionId);
     case 'requestTab': return await requestTab(params);
     case 'toolApproval': return await toolApproval(params);
-    case 'getTabs':      return await getOpenTabs(params.ownerId, params.sessionId);
+    case 'getTabs':      return await getOpenTabs(params.ownerId, params.sessionId,
+      { includeHidden: params.includeHidden === true });
     case 'waitForUrl':   return await waitForTabProperty('url', params);
     case 'waitForTitle': return await waitForTabProperty('title', params);
     case 'getOpenedTabs': return await getOpenedTabs(params.tabId);
@@ -2099,15 +2243,42 @@ async function captureScreenshot(params = {}) {
   }
 }
 
-async function getOpenTabs(ownerId = null, sessionId = null) {
+let containerNames = null;
+async function containerNameMap() {
+  if (containerNames) return containerNames;
   try {
-    const tabs = await browser.tabs.query({});
+    const identities = await browser.contextualIdentities.query({});
+    containerNames = new Map(identities.map(i => [i.cookieStoreId, { name: i.name, userContextId: i.userContextId }]));
+  } catch {
+    containerNames = new Map();
+  }
+  return containerNames;
+}
+// Zen does not list another space's tabs in query, so a caller that needs the whole inventory asks
+// for it and pays for the probe. A hidden tab has no position in the visible strip, so index is null.
+async function getOpenTabs(ownerId = null, sessionId = null, { includeHidden = false } = {}) {
+  try {
+    const visible = noteTabs(await browser.tabs.query({}));
+    const hidden = includeHidden
+      ? (await probeTabs(new Set(visible.map(tab => tab.id)))).filter(tab => !visible.some(v => v.id === tab.id))
+      : [];
+    const names = await containerNameMap();
+    const row = (t, isHidden) => {
+      const container = t.cookieStoreId ? names.get(t.cookieStoreId) : null;
+      return {
+        id: t.id, url: t.url, title: t.title, active: t.active, windowId: t.windowId,
+        index: isHidden ? null : t.index, pinned: !!t.pinned, discarded: !!t.discarded, hidden: isHidden,
+        owned: ownsTab(t.id, ownerId, sessionId),
+        space: tabSpaces.get(t.id) ?? null,
+        container: t.cookieStoreId ?? null,
+        containerName: container?.name ?? null,
+        containerId: container?.userContextId ?? null,
+      };
+    };
     return {
       ownershipByClient: true,
-      tabs: tabs.map(t => ({
-        id: t.id, url: t.url, title: t.title,
-        active: t.active, windowId: t.windowId, index: t.index, owned: ownsTab(t.id, ownerId, sessionId)
-      }))
+      launch: LAUNCH,
+      tabs: [...visible.map(tab => row(tab, false)), ...hidden.map(tab => row(tab, true))],
     };
   } catch (e) {
     return { error: e.message };
@@ -2308,11 +2479,33 @@ function timedOutWaitingFor(tabId, requestBefore) {
     + 'instead of repeating the navigation.' };
 }
 
-async function createTab(url, { wait = false, timeout = 15000, ownerId = null } = {}) {
+// How long the bridge lets a marker tab settle before it loads the real URL is zero: Zen files a
+// background tab into the marker's space while addTab runs. Recorded so a listing can say where a
+// tab was opened; the browser never reports a tab's space, so this is a fact about creation only.
+const tabSpaces = new Map();
+// Marker URLs are the only way a WebExtension can ask Zen for a space: Space Routing matches URLs,
+// and one generated rule per container sends the marker to the space bound to that container.
+const spaceMarkerUrl = cookieStoreId => `about:blank#kitsune-space=${cookieStoreId};`;
+
+async function createTab(url, { wait = false, timeout = 15000, ownerId = null, cookieStoreId = null,
+  spaceMarker = null, space = null } = {}) {
+  if (agentPaused) {
+    return tabError('The user stopped the agent, so no tab was opened', 'agent_paused',
+      { space: space ?? null }, false);
+  }
   try {
     const target = url || 'about:blank';
-    const tab = await browser.tabs.create({ url: target, active: false });
+    const opened = spaceMarker || target;
+    const create = { url: opened, active: false };
+    if (cookieStoreId) create.cookieStoreId = cookieStoreId;
+    const tab = await browser.tabs.create(create);
     markAgentTab(tab.id, ownerId);
+    noteTab(tab);
+    if (space) tabSpaces.set(tab.id, space);
+    if (opened !== target) {
+      // Zen has already filed the tab by the marker's route; the real URL loads inside that space.
+      await browser.tabs.update(tab.id, { url: target }).catch(() => {});
+    }
     if (!wait) return { ok: true, tabId: tab.id };
     // A new tab has no previous document, so any non-about: 'complete' is the destination.
     const loaded = target.startsWith('about:')
@@ -2561,6 +2754,8 @@ async function wokenPageState(tabId, since, deadline) {
 const TAB_FAILURE_HINTS = {
   window_unavailable: 'List windows with browser_windows and target an open window with available tabs.',
   tab_closed: 'The tab no longer exists; list tabs with browser_tabs and target an open tab.',
+  tab_unavailable: 'The browser did not answer for this tab, which is not proof it closed: retry once, ' +
+    'then list tabs again and use the tab id that listing returns.',
   tab_unloaded: 'The tab was unloaded; wake it with browser_wake_tab, then take a new browser_snapshot.',
   navigating: 'The tab is loading a new document; wait for it with browser_wait_for, then take a new browser_snapshot.',
   content_unavailable: 'The page did not answer; inspect it with browser_snapshot before repeating the action.',
@@ -2602,16 +2797,31 @@ async function hostPermissionDenial(url) {
 }
 
 async function tabState(tabId) {
-  try {
-    const tab = await browser.tabs.get(tabId);
+  const found = await tabExists(tabId);
+  if (found.tab) {
+    const tab = found.tab;
     return { tabId, url: tab.url, status: tab.status, ...(tab.discarded ? { discarded: true } : {}) };
-  } catch {
-    return null;
   }
+  if (found.closed) return null;
+  return { tabId, unknown: true, reason: found.error };
+}
+
+// null when the state is usable, the refusal to return when it is not. Closed and unknown are
+// different answers: only the first means the tab is gone.
+function tabStateError(state, tabId) {
+  if (!state) return tabError(`Tab ${tabId} no longer exists`, 'tab_closed', { tabId });
+  if (state.unknown) return tabUnavailableError(tabId, state.reason, null);
+  return null;
 }
 
 function tabError(message, code, state, retryable = true) {
   return { error: message, code, retryable, hint: TAB_FAILURE_HINTS[code], state };
+}
+// The browser refused to answer for a tab without saying it is gone (private window tab, extension
+// reloading, timeout). Reporting this as closed is how an agent starts over and loses a live tab.
+function tabUnavailableError(tabId, reason, action) {
+  return tabError(`The browser did not answer for tab ${tabId}`, 'tab_unavailable',
+    { tabId, action, reason }, true);
 }
 
 const WINDOW_ACTIONS = new Set(['closeWindow', 'focusWindow', 'resizeWindow']);
@@ -2627,7 +2837,8 @@ function userTabReadOnlyError(message, state) {
 
 async function tabFailure(tabId, message, dispatched) {
   const state = await tabState(tabId);
-  if (!state) return tabError(message, 'tab_closed', { tabId });
+  const refusal = tabStateError(state, tabId);
+  if (refusal) return refusal;
   const code = state.discarded ? 'tab_unloaded' : state.status === 'loading' ? 'navigating' : 'content_unavailable';
   return tabError(message, code, state, !dispatched);
 }
@@ -2719,7 +2930,11 @@ async function getPageText(params) {
 // Tab APIs fail opaquely; name the common case of a tab that no longer exists.
 async function tabApiError(tabId, e) {
   if (e.tabAdmissionResult) return e.tabAdmissionResult;
-  if (tabId != null && !(await tabState(tabId))) return tabError(e.message, 'tab_closed', { tabId });
+  if (tabId != null) {
+    const state = await tabState(tabId);
+    const refusal = tabStateError(state, tabId);
+    if (refusal) return { ...refusal, error: refusal.code === 'tab_closed' ? e.message : refusal.error };
+  }
   return { error: e.message };
 }
 
@@ -3520,6 +3735,11 @@ async function forwardToContent(action, params) {
     // Verify the target tab before anything can reach a page, including a retry.
     const state = await tabState(tabId);
     if (!state) return tabError(`Tab ${tabId} no longer exists`, 'tab_closed', { tabId });
+    if (state.unknown) {
+      // Answering "closed" here is how a live tab is lost: only the browser saying so counts.
+      return { error: `The browser did not answer for tab ${tabId}`, code: 'tab_unavailable',
+        retryable: true, hint: TAB_FAILURE_HINTS.tab_unavailable, state: { tabId, reason: state.reason } };
+    }
     if (isRestrictedUrl(state.url)) {
       return tabError(`Cannot access browser internal page: ${state.url.split('?')[0]}`, 'restricted_page', state);
     }
@@ -4143,7 +4363,8 @@ async function describeTarget(params) {
   const tabId = params.tabId ?? await getActiveTabId();
   if (tabId == null) return noActiveTab('No active tab found');
   const state = await tabState(tabId);
-  if (!state) return tabError(`Tab ${tabId} no longer exists`, 'tab_closed', { tabId });
+  const refusal = tabStateError(state, tabId);
+  if (refusal) return refusal;
   const frame = await targetFrameInfo(tabId, params);
   if (!params.inspect) return { tabId, url: state.url, ...frame };
   const target = await forwardToContent('describeTarget', { ...params, tabId });

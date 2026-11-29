@@ -33,6 +33,7 @@ class ScriptedExtension:
         self.lock = threading.Lock()
         self.tabs = [dict(t) for t in tabs]
         self.actions = []
+        self.sent_commands = []  # every command with its parameters; HistoryExtension keeps its own commands
         self.ws = None
         connected = threading.Event()
         self.thread = threading.Thread(target=self._serve, args=(bridge.ws_port, connected), daemon=True)
@@ -55,6 +56,7 @@ class ScriptedExtension:
                     command = json.loads(message)
                     with self.lock:
                         self.actions.append(command["action"])
+                        self.sent_commands.append(dict(command))
                     ws.send(json.dumps({"id": command["id"], "result": self._answer(command)}))
         except ConnectionClosed:
             pass
@@ -126,6 +128,17 @@ class OwnedBridgeTabInventoryTests(unittest.TestCase):
         self.assertLess(time.monotonic() - start, FRESH_READ_SECONDS)
         self.assertNotIn("_cached", result)
         return result
+
+    def test_listing_asks_for_the_tabs_of_other_spaces(self):
+        # Zen's tabs.query lists the active space only, so a listing that did not ask for more
+        # would hide the tab the agent just opened in another space (see background_zen_spaces.cjs).
+        hidden = tab(9, "https://example.test/agents")
+        hidden["hidden"] = True
+        extension = self.extension(tab(1, "https://example.test/", active=True), hidden)
+        listed = self.list_tabs()
+        sent = [command for command in extension.sent_commands if command["action"] == "getTabs"][-1]
+        self.assertIs(sent.get("includeHidden"), True)
+        self.assertIn(9, [item["id"] for item in listed["tabs"]])
 
     def test_fresh_home_reports_no_inventory_until_extension_then_its_first_tabs(self):
         before = self.call("GET", "/api/tabs")

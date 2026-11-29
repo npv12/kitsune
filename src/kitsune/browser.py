@@ -201,15 +201,19 @@ class Browser:
         return Tab(self, active[0])
 
     def new_tab(self, url: str = "about:blank", *, wait: bool = True, timeout: int = 15000,
-                confirm: str | None = None) -> "Tab":
+                space: str | None = None, confirm: str | None = None) -> "Tab":
         """Open url in a background tab that the user does not see, which a client owns.
 
         wait=True waits up to timeout ms for the load; a load that does not finish raises
         TimedOut and leaves the tab open, with its id in error.result["tabId"], unless the
         page's DOM is parsed by then, so that it can be read and acted on. A page that looks like
         it is still rendering warns at the tab's next read, unless a tab.wait_for comes first.
+        space names a Zen space to file the tab into without moving the user's view; without it
+        the tab opens in the space the user is in.
         """
         body = _with_confirm({"url": url}, confirm)
+        if space:
+            body["space"] = space
         if not wait:
             return Tab(self, self.request("/api/new-tab", body)["tabId"])
         if timeout <= 0:

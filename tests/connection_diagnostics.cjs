@@ -126,7 +126,11 @@ async function testHelloCarriesTheSourceAndManifestHashes() {
   const h = background({ files: HASH_FILES });
   const ws = h.socket();
   await ws.onopen();
-  assert.deepEqual(ws.messages[0],
+  // The launch id names this background page's browser session, so a stale tab id can be told apart
+  // from a live one (see tests/background_zen_spaces.cjs).
+  const { launch, ...hello } = ws.messages[0];
+  assert.match(launch, /^[0-9a-f]{8}$/);
+  assert.deepEqual(hello,
     { type: 'hello', version: '0.2.1', build: 'dev', sourceHash: SOURCE_HASH, manifestHash: MANIFEST_HASH, popupUsage: true });
 
   // Firefox's getManifest() lists script paths as absolute moz-extension:// URLs (seen in a real
@@ -146,7 +150,8 @@ async function testHelloCarriesTheSourceAndManifestHashes() {
   ]) {
     const unknown = background({ files });
     await unknown.socket().onopen();
-    assert.deepEqual(unknown.socket().messages[0],
+    const { launch: ignored, ...message } = unknown.socket().messages[0];
+    assert.deepEqual(message,
       { type: 'hello', version: '0.2.1', build: 'dev', sourceHash, manifestHash, popupUsage: true });
   }
 }

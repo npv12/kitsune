@@ -759,7 +759,8 @@ NEW_TAB_TIMEOUT_MS = 15000
 
 @_core
 def browser_tabs(action: str, index: float | None = None, url: str | None = None,
-                 confirm_token: str | None = None, tab_id: int | None = None, reason: str | None = None) -> dict:
+                 confirm_token: str | None = None, tab_id: int | None = None, reason: str | None = None,
+                 space: str | None = None) -> dict:
     global _current_tab
     if action == "request":
         if (index is None) == (tab_id is None):
@@ -780,10 +781,13 @@ def browser_tabs(action: str, index: float | None = None, url: str | None = None
     if action == "new":
         # The new tab's index replaces the bridge's tabId, which no core tool takes. With a url, it waits
         # for the load, and pageText makes the result carry a small page's text as browser_navigate's (#448).
-        if url is None:
+        if url is None and not space:
             result = k.browser_tabs("new", confirm_token=confirm_token)
         else:
-            body = {"url": url, "wait": True, "timeout": NEW_TAB_TIMEOUT_MS, "pageText": True}
+            body = {"url": url if url is not None else "about:blank",
+                    "wait": True, "timeout": NEW_TAB_TIMEOUT_MS, "pageText": True}
+            if space:
+                body["space"] = space
             result = k._post("/api/new-tab", k._request_body(body, confirm_token=confirm_token),
                              timeout=NEW_TAB_TIMEOUT_MS / 1000 + 10)
         if not isinstance(result.get("tabId"), int):
