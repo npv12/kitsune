@@ -1,5 +1,9 @@
 # Kitsune
 
+> **This checkout is a Zen-native fork.** Tab handles survive moves between Zen spaces, spaces can
+> be named when a tab is opened, and only a real "Invalid tab ID" counts as closed. What changed
+> and how to install it: [ZEN.md](ZEN.md). Everything below is upstream Kitsune's own README.
+
 <!-- mcp-name: io.github.junyeong-nero/kitsune -->
 
 ![Kitsune: an orange fox in a browser window, connecting your browser and your AI agent](https://raw.githubusercontent.com/junyeong-nero/kitsune/main/assets/kitsune-hero.png)

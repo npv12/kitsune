@@ -34,7 +34,7 @@ Releases run from [`.github/workflows/release.yml`](../.github/workflows/release
    environment named `amo` and add them as environment secrets
    `AMO_JWT_ISSUER` and `AMO_JWT_SECRET`. Never commit them, post them in issues,
    or paste them into chats; regenerate them on AMO if they leak. The first
-   signed upload creates the add-on (ID `kitsune@junyeong-nero.github.io`) as
+   signed upload creates the add-on (ID `kitsune-zen@npv12.github.io` in this fork) as
    self-distributed (unlisted) on your AMO account.
 
 ## Releasing a version

@@ -33,8 +33,17 @@ SOURCE = ROOT / "extension"
 START, END = "@kitsune-dev-only:start", "@kitsune-dev-only:end"
 BUILD_LINE = "const KITSUNE_BUILD = 'dev';"
 BUILD_FILES = ("content/content.js", "background/background.js")
-# Update manifest (scripts/update_manifest.py) attached to every GitHub release.
+# Update manifest (scripts/update_manifest.py) attached to every GitHub release. It names
+# upstream's add-on id, so only a build that keeps that id points at it: a fork with its own id
+# has no update manifest of its own yet and must not be sent to someone else's.
 UPDATE_URL = "https://github.com/junyeong-nero/kitsune/releases/latest/download/updates.json"
+UPSTREAM_ID = "kitsune@junyeong-nero.github.io"
+
+
+def update_url_for(gecko_id: str | None) -> str | None:
+    return UPDATE_URL if gecko_id == UPSTREAM_ID else None
+
+
 VARIANTS = ("signed", "dev", "chrome")
 CHROME_DIR = "chrome"
 CHROME_COMPAT = f"{CHROME_DIR}/compat.js"
@@ -159,7 +168,10 @@ def build(variant: str, out: Path, version: str) -> Path:
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     manifest["version"] = version
     if variant == "signed":
-        manifest["browser_specific_settings"]["gecko"]["update_url"] = UPDATE_URL
+        gecko = manifest["browser_specific_settings"]["gecko"]
+        url = update_url_for(gecko.get("id"))
+        if url:
+            gecko["update_url"] = url
     if variant == "chrome":
         fill_background_scripts(out / CHROME_SERVICE_WORKER, manifest["background"]["scripts"])
         manifest = chrome_manifest(manifest)

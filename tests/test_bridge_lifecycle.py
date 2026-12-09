@@ -171,6 +171,13 @@ class BridgeControlTests(unittest.TestCase):
 
 
 class BridgeCliAndStatusTests(unittest.TestCase):
+    def setUp(self):
+        # bridge.run applies the ask lock file to _policy before the daemon lock check, so on a
+        # machine whose bridge once ran locked these CLI tests would leak ask mode into later ones.
+        policy = patch.dict(bridge._policy, {})
+        policy.start()
+        self.addCleanup(policy.stop)
+
     def test_cli_status_does_not_start_bridge(self):
         for status in (None, {"build": "example", "status": "running"}):
             with self.subTest(status=status), patch.object(control, "status", return_value=status), \
@@ -296,6 +303,10 @@ class BridgeIdleShutdownTests(unittest.TestCase):
         try_lock = patch.object(control, "try_lifecycle_lock", return_value=self.lock)
         self.try_lock = try_lock.start()
         self.addCleanup(try_lock.stop)
+        # bridge.run applies the ask lock file to _policy; keep that off this class too (see above).
+        policy = patch.dict(bridge._policy, {})
+        policy.start()
+        self.addCleanup(policy.stop)
 
     def watch(self, idle_timeout, during=None, run_for=1.0):
         """Run the watcher; return seconds until shutdown, or None if it never fired."""

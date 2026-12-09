@@ -35,10 +35,13 @@ class BuildExtensionTests(unittest.TestCase):
         self.assertEqual(content.count("eval("), 2)
         self.assertIn("const KITSUNE_BUILD = 'dev';", content)
 
-    def test_only_signed_build_has_update_url(self):
+    def test_only_an_upstream_id_build_has_update_url(self):
+        # This fork signs under its own add-on id, so it must not advertise someone else's updates.
         signed = json.loads((self.build("signed") / "manifest.json").read_text(encoding="utf-8"))
-        self.assertEqual(signed["browser_specific_settings"]["gecko"]["update_url"], build_extension.UPDATE_URL)
-        self.assertEqual(signed["browser_specific_settings"]["gecko"]["id"], "kitsune@junyeong-nero.github.io")
+        self.assertEqual(signed["browser_specific_settings"]["gecko"]["id"], "kitsune-zen@npv12.github.io")
+        self.assertNotIn("update_url", signed["browser_specific_settings"]["gecko"])
+        self.assertEqual(build_extension.update_url_for(build_extension.UPSTREAM_ID), build_extension.UPDATE_URL)
+        self.assertIsNone(build_extension.update_url_for("kitsune-zen@npv12.github.io"))
         for manifest in (
             json.loads((self.build("dev") / "manifest.json").read_text(encoding="utf-8")),
             json.loads((ROOT / "extension" / "manifest.json").read_text(encoding="utf-8")),

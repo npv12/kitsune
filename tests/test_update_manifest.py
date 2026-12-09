@@ -36,8 +36,8 @@ class UpdateManifestTests(unittest.TestCase):
         xpi = self.xpi("kitsune-9.9.9.xpi")
         data = update_manifest.update_manifest(xpi)
         gecko = json.loads((ROOT / "extension" / "manifest.json").read_text())["browser_specific_settings"]["gecko"]
-        self.assertEqual(list(data["addons"]), ["kitsune@junyeong-nero.github.io"])
-        self.assertEqual(data["addons"]["kitsune@junyeong-nero.github.io"]["updates"], [{
+        self.assertEqual(list(data["addons"]), ["kitsune-zen@npv12.github.io"])
+        self.assertEqual(data["addons"]["kitsune-zen@npv12.github.io"]["updates"], [{
             "version": "9.9.9",
             "update_link": "https://github.com/junyeong-nero/kitsune/releases/download/v9.9.9/kitsune-9.9.9.xpi",
             "update_hash": "sha256:" + hashlib.sha256(xpi.read_bytes()).hexdigest(),

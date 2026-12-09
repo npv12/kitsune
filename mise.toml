@@ -1,0 +1,21 @@
+# Tasks for building and signing this fork's extension. Credentials live in mise.local.toml,
+# which mise loads on top of this file and which is gitignored.
+
+[tasks."build:signed"]
+description = "Signed variant of the extension (dev-only code stripped), in build/extension-signed"
+run = "uv run python scripts/build_extension.py signed --out build/extension-signed"
+
+[tasks.sign]
+description = "Build the signed variant and submit it to AMO as an unlisted add-on (needs AMO_KEY/AMO_SECRET)"
+run = """
+uv run python scripts/build_extension.py signed --out build/extension-signed
+npx --yes web-ext@latest sign \
+  --source-dir build/extension-signed \
+  --artifacts-dir dist \
+  --channel unlisted \
+  --api-key "$AMO_KEY" --api-secret "$AMO_SECRET"
+"""
+
+[tasks.install]
+description = "Install the signed XPI from dist/ into Zen"
+run = 'open -a Zen dist/*.xpi'

@@ -6,7 +6,7 @@ build-backend = "hatchling.build"
 # server. kitsune-browser-mcp (packages/kitsune-browser-mcp) installs that server's commands.
 [project]
 name = "kitsune-browser"
-version = "0.9.1"
+version = "0.9.2"
 description = "Drive a recent Firefox-based browser you already have open from Python or an AI agent."
 readme = "README.md"
 license = "MIT"

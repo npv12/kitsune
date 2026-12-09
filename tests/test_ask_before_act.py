@@ -727,5 +727,34 @@ class ServerToolTests(unittest.TestCase):
         self.assertFalse(tools["browser_click"].annotations.readOnlyHint)
 
 
+class AskNavigationTests(AskBeforeActTestCase):
+    """Fork addition: with askNavigation on, every navigation is held so the person picks the tab."""
+
+    def setUp(self):
+        super().setUp()
+        patcher = patch.dict(bridge._policy, {"askNavigation": True})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_a_plain_navigation_is_held_with_the_url_it_would_load(self):
+        held = self.held(lambda h: h.handle_navigate(), {"url": "https://example.com/"})
+        self.assertEqual(held["state"]["holdReason"], "navigation")
+        self.assertIn("https://example.com/", held["state"]["description"])
+        self.assertEqual(self.extension.actions(), [], "nothing reached the page")
+
+    def test_a_new_tab_is_held_and_says_what_it_would_open(self):
+        held = self.held(lambda h: h.handle_new_tab(), {"url": "https://example.com/"})
+        self.assertEqual(held["state"]["holdReason"], "navigation")
+        self.assertIn("opens https://example.com/", held["state"]["description"])
+
+    def test_approving_runs_the_navigation_once(self):
+        held = self.held(lambda h: h.handle_navigate(), {"url": "https://example.com/"})
+        token = held["state"]["confirmToken"]
+        status, result = self.call(lambda h: h.handle_navigate(),
+                                   {"url": "https://example.com/", "confirmToken": token})
+        self.assertEqual((status, result.get("ok")), (200, True))
+        self.assertEqual(self.extension.actions(), ["navigate"])
+
+
 if __name__ == "__main__":
     unittest.main()

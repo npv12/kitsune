@@ -16,7 +16,7 @@ spec = importlib.util.spec_from_file_location("amo_signed_xpi", ROOT / "scripts"
 amo_signed_xpi = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(amo_signed_xpi)
 
-DETAIL = "https://addons.mozilla.org/api/v5/addons/addon/kitsune@junyeong-nero.github.io/versions/v9.9.9/"
+DETAIL = "https://addons.mozilla.org/api/v5/addons/addon/kitsune-zen@npv12.github.io/versions/v9.9.9/"
 FILE = "https://addons.mozilla.org/firefox/downloads/file/1/kitsune-9.9.9.xpi"
 
 

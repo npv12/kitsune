@@ -44,7 +44,7 @@ try:
 except ImportError:
     sys.exit("websockets is not installed. Reinstall kitsune with its dependencies.")
 
-from . import bridge_control, browser_diagnostics, file_lock, login, private_files
+from . import bridge_control, browser_diagnostics, file_lock, login, private_files, zen_spaces
 from . import tool_approvals
 from .task_modes import (
     APPROVAL_HEADER, APPROVER_HEADER, CALL_HEADER, CLIENT_HEADER, CLIENT_ID_PATTERN, GATEWAY_TOOL_HEADER,
@@ -301,7 +301,10 @@ async def _ask_tool_in_browser(tool, summary=""):
 
 
 _policy = {"allow": [], "deny": [], "readonly": False,
-           "ask": False, "askUrls": list(DEFAULT_ASK_URLS), "askLocked": False}
+           "ask": False, "askUrls": list(DEFAULT_ASK_URLS), "askLocked": False,
+           # Fork addition: hold every navigation, not only payment-like ones, so a person always
+           # sees and can pick the tab before an agent takes the browser somewhere.
+           "askNavigation": False}
 _sessions_dir = os.path.join(DATA_DIR, "sessions")
 
 def _cache_key(action, params):
@@ -2341,6 +2344,8 @@ def _history_policy_from_env(environ):
 
 
 _policy.update(_history_policy_from_env(os.environ))
+if os.environ.get("KITSUNE_ASK_NAVIGATION", "").lower() in {"1", "true", "yes", "on"}:
+    _policy["askNavigation"] = True
 # Every URL deny pattern and non-empty allow list browser_set_policy ever set. History results
 # stay filtered by all of them, so loosening the URL policy for page actions never widens history.
 _history_url_floor = {"deny": [], "allow": []}
@@ -2990,6 +2995,11 @@ async def _held_reason(action, params):
                                "OS keyboard, a browser command that acts outside the page (save, open, print)")
     elif pattern := _ask_url_match(url):
         reason, description = "payment_url", f"opens a payment-like URL ({pattern}): {url}"
+    elif _policy.get("askNavigation") and action in _ASK_NAVIGATION_ACTIONS and url:
+        # The fork's whole-navigation hold: same shape as a payment hold, so the person sees the
+        # tab and the URL they are approving.
+        verb = "opens" if action == "newTab" else "navigates to"
+        reason, description = "navigation", f"{verb} {url}"
     elif _outcome_key(action, params) in _unknown_outcomes:
         reason, description = "unknown_outcome", "repeats a write whose previous outcome is unknown"
 
@@ -3195,6 +3205,8 @@ def _invalid_ask_policy(body):
     """Return why set-policy's ask/askUrls are invalid, else None; nothing is coerced."""
     if "ask" in body and not isinstance(body["ask"], bool):
         return "ask must be true or false"
+    if "askNavigation" in body and not isinstance(body["askNavigation"], bool):
+        return "askNavigation must be true or false"
     if "askUrls" in body:
         urls = body["askUrls"]
         if not isinstance(urls, list):
@@ -4594,6 +4606,50 @@ async def _js_full_async(body):
 _IMAGE_URL = _re.compile(r"^https?://[^?#]+\.(?:jpe?g|png|gif|webp|avif|bmp)(?:[?#].*)?$", _re.I)
 
 
+def place_in_space(body, space):
+    """Turn a space name into the container and marker URL that file the tab into it.
+
+    Returns (status, payload) to refuse with, or None when body now names the space.
+    """
+    try:
+        profile = zen_spaces.resolve_profile()
+        target = zen_spaces.resolve_space(space, profile)
+        health = zen_spaces.rule_health(profile)
+    except zen_spaces.SpaceError as error:
+        return 409, {"error": str(error), "code": error.code, "retryable": True,
+                     "hint": error.hint, "state": error.state}
+    entry = next((item for item in health["spaces"] if item["uuid"] == target["uuid"]), None)
+    rule = entry["rule"] if entry else "rule_missing"
+    if rule == "rule_missing":
+        try:
+            installed = zen_spaces.install_rules(profile)
+        except zen_spaces.SpaceError as error:
+            return 409, {"error": str(error), "code": error.code, "retryable": True,
+                         "hint": error.hint, "state": error.state}
+        return 409, {
+            "error": "Wrote the Zen Space Routing rules this needs; Zen reads them at startup, "
+                     "so restart it and repeat this call.",
+            "code": "zen_rules_written",
+            "retryable": True,
+            "hint": "Restart Zen once, then open the tab again. Every bound space keeps its rule.",
+            "state": {"space": target["name"], "added": installed["added"],
+                      "rules": installed["spaces"]},
+        }
+    if rule != "ok":
+        return 409, {
+            "error": f"Zen space {target['name']!r} cannot be targeted: {rule.replace('_', ' ')}",
+            "code": "space_not_targetable",
+            "retryable": False,
+            "hint": "Bind that space to its own container in Zen's space settings, or omit space "
+                    "to open the tab in the current space.",
+            "state": {"space": target["name"], "rule": rule},
+        }
+    body["cookieStoreId"] = target["cookieStoreId"]
+    body["spaceMarker"] = zen_spaces.marker_url(target["cookieStoreId"])
+    body["space"] = target["name"]
+    return None
+
+
 def _wrap_image_url(body):
     """Opening a bare image URL (an ImageDocument) knocks the extension offline. Serve it inside
     a tiny local page instead; the image is #zlimg. Pass {"raw": true} to skip."""
@@ -5965,6 +6021,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
             "scheduler": _scheduler_snapshot(),
             "keep_alive_tabs": _active_keep_alive_tabs(),
             "diagnosis": _connection_diagnosis(),
+            "zen": zen_spaces.summary(),
         }
         if parse_qs(urlsplit(self.path).query).get("diagnostics") == ["true"]:
             socket, generation, info = extension_ws, extension_ws_generation, extension_info
@@ -6039,8 +6096,10 @@ class BridgeHandler(BaseHTTPRequestHandler):
         # A POST of {"mine": true} lists only the caller's own tabs (#325).
         body = self.read_body()
         own_only = isinstance(body, dict) and body.get("mine") is True
-        # Tabs change through async navigation and outside the bridge; never cache the inventory.
-        result = self.run_async(send_to_extension("getTabs"))
+        # Zen's tabs.query lists the active space only, so an inventory that asks for no more would
+        # hide the tabs the agent put in another space: the tab it just opened would read as gone.
+        # Hidden tabs come back after the visible ones with no index, so positions stay valid.
+        result = self.run_async(send_to_extension("getTabs", {"includeHidden": True}))
         self.send_json(200, _with_own_tabs(result, own_only))
 
     def _dom_scope(self, keys):
@@ -6373,7 +6432,15 @@ class BridgeHandler(BaseHTTPRequestHandler):
         self._send_extension_action("switchTab", self.read_body())
 
     def handle_new_tab(self):
-        self._send_extension_action("newTab", _wrap_image_url(self.read_body()))
+        body = self.read_body()
+        space = body.pop("space", None)
+        if space:
+            refusal = place_in_space(body, space)
+            if refusal:
+                self.send_json(*refusal)
+                return
+        self._send_extension_action("newTab", _wrap_image_url(body))
+
 
     def handle_wait_for_element(self):
         body = self.read_body()
@@ -6601,6 +6668,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 loosened.append("ask cannot be turned off")
             if "askUrls" in body and not set(_policy["askUrls"]) <= set(body["askUrls"] or []):
                 loosened.append("askUrls cannot drop patterns")
+            if body.get("askNavigation") is False and _policy["askNavigation"]:
+                loosened.append("askNavigation cannot be turned off")
             if loosened:
                 self.send_json(403, {"error": "Ask-before-act is locked for this bridge (started with "
                                               f"{ASK_BEFORE_ACT_ENV}=1, --ask-before-act, or {ASK_LOCK_FILE}): "
@@ -6623,6 +6692,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
         _raise_history_url_floor(body)
         if "ask" in body: _policy["ask"] = body["ask"]
         if "askUrls" in body: _policy["askUrls"] = list(body["askUrls"])
+        if "askNavigation" in body: _policy["askNavigation"] = bool(body["askNavigation"])
         if "allow" in body: _policy["allow"] = list(body["allow"])
         if "deny" in body: _policy["deny"] = list(body["deny"])
         if "readonly" in body: _policy["readonly"] = bool(body["readonly"])

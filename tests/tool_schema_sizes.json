@@ -163,9 +163,9 @@
   "browser_tabs": {
     "description": 33,
     "firstParagraph": 33,
-    "inputSchema": 599,
-    "total": 788,
-    "firstParagraphTotal": 788
+    "inputSchema": 695,
+    "total": 884,
+    "firstParagraphTotal": 884
   },
   "browser_take_screenshot": {
     "description": 125,

@@ -870,11 +870,24 @@
       "description": "Tab index (close defaults to current).",
       "type": "number"
      },
-     "tab_id": {"type": "integer", "description": "close, request: ID instead of index."},
-     "confirm_token": {"type": "string", "description": "request: approval token."},
-     "reason": {"type": "string", "description": "request: reason shown to user."},
+     "tab_id": {
+      "type": "integer",
+      "description": "close, request: ID instead of index."
+     },
+     "confirm_token": {
+      "type": "string",
+      "description": "request: approval token."
+     },
+     "reason": {
+      "type": "string",
+      "description": "request: reason shown to user."
+     },
      "url": {
       "description": "new: URL; returns its snapshot.",
+      "type": "string"
+     },
+     "space": {
+      "description": "new: Zen space to open in; default the current space.",
       "type": "string"
      }
     },

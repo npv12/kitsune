@@ -37,6 +37,39 @@ browser.storage.local.get(IDLE_KEY).then(stored => {
 });
 showCount();
 
+// Stop closes what the agent has open and refuses new agent tabs until resumed; Close only closes.
+// The control is optional: a popup without it still works.
+const stopButton = document.getElementById('stop-agent');
+let paused = false;
+
+async function showPaused() {
+  if (!stopButton) return;
+  const state = await browser.runtime.sendMessage({ action: 'agentPaused' });
+  paused = state?.paused === true;
+  stopButton.textContent = paused ? 'Resume agent' : 'Stop agent';
+  stopButton.setAttribute?.('aria-pressed', String(paused));
+}
+
+stopButton?.addEventListener('click', async () => {
+  stopButton.disabled = true;
+  try {
+    const result = await browser.runtime.sendMessage({ action: 'setAgentPaused', paused: !paused });
+    paused = result?.paused === true;
+    resultLine.textContent = paused
+      ? `Agent stopped${result?.closed ? `, ${result.closed} tab${result.closed === 1 ? '' : 's'} closed` : ''}.`
+      : 'Agent resumed.';
+    resultLine.hidden = false;
+  } catch {
+    resultLine.textContent = 'Could not change the agent state. Try again.';
+    resultLine.hidden = false;
+  } finally {
+    stopButton.disabled = false;
+    await showPaused();
+    await showCount();
+  }
+});
+showPaused();
+
 async function showUsage() {
   const { connected, calls, lastActivity } = await browser.runtime.sendMessage({ action: 'popupStatus' });
   const connection = document.getElementById('connection');
